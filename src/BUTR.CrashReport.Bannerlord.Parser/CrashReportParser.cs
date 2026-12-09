@@ -40,12 +40,17 @@ public static class CrashReportParser
         const string enhancedStacktraceStartDelimiter2 = "<div id=\"enhanced-stacktrace\" class=\"headers-container\">";
         const string enhancedStacktraceEndDelimiter = "</div>";
 
-        var idx = 0;
+        var idx = -1;
         if (rawContent.IndexOf(enhancedStacktraceStartDelimiter1.AsSpan(), StringComparison.Ordinal) is var enhancedStacktraceStartIdx1 and not -1) idx = enhancedStacktraceStartIdx1;
         if (rawContent.IndexOf(enhancedStacktraceStartDelimiter2.AsSpan(), StringComparison.Ordinal) is var enhancedStacktraceStartIdx2 and not -1) idx = enhancedStacktraceStartIdx2;
 
-        if (version < 1000 && idx != -1)
+        if (version < 1000)
         {
+            // Without the block there is nothing to read. Escaping the report from its start up to the first </div>, as
+            // this did before, copied the whole report once per tag and could never find the block either.
+            if (idx == -1)
+                return [];
+
             var enhancedStacktraceEndIdx = rawContent.Slice(idx).IndexOf(enhancedStacktraceEndDelimiter.AsSpan(), StringComparison.Ordinal) - enhancedStacktraceEndDelimiter.Length;
             var enhancedStacktraceRaw = rawContent.Slice(idx, enhancedStacktraceEndIdx).ToString();
             while (GetAllOpenTags(enhancedStacktraceRaw.AsSpan(), span => !span.SequenceEqual(enhancedStacktraceStartDelimiter1.AsSpan()) && !span.SequenceEqual(enhancedStacktraceStartDelimiter2.AsSpan()) && span is not "<ul>" and not "<li>" and not "<br>" and not "<pre>") is { Count: > 0 } toEscape)
@@ -268,18 +273,69 @@ public static class CrashReportParser
         };
     }
 
+    // Splits like string.Split(["<br>", "</br>"], RemoveEmptyEntries) followed by trimming each part and dropping the
+    // empty ones, over spans: the exception block can be as large as the report itself.
+    private static bool NextExceptionLine(ref ReadOnlySpan<char> rest, out ReadOnlySpan<char> line)
+    {
+        while (!rest.IsEmpty)
+        {
+            var br = rest.IndexOf("<br>".AsSpan(), StringComparison.Ordinal);
+            var closingBr = rest.IndexOf("</br>".AsSpan(), StringComparison.Ordinal);
+            var end = br == -1 ? closingBr : closingBr == -1 ? br : Math.Min(br, closingBr);
+
+            line = (end == -1 ? rest : rest.Slice(0, end)).Trim();
+            rest = end == -1 ? ReadOnlySpan<char>.Empty : rest.Slice(end + (end == br ? "<br>".Length : "</br>".Length));
+            if (!line.IsEmpty)
+                return true;
+        }
+
+        line = default;
+        return false;
+    }
+
+    // As string.StartsWith(string), which compares with the current culture. Only the start of the line is compared:
+    // on netstandard2.0 a culture comparison of a span copies it into a string, and a line can be the whole report.
+    // The result differs only if the field name follows more than about 245 ignorable characters.
+    private static bool StartsWithField(ReadOnlySpan<char> line, string field)
+    {
+        const int maxPrefixLength = 256;
+        return line.Slice(0, Math.Min(line.Length, maxPrefixLength)).ToString().StartsWith(field, StringComparison.CurrentCulture);
+    }
+
     private static ExceptionModel ParseExceptions(HtmlNode node, ModuleModel[] modules)
     {
+        const string innerExceptionDelimiter = "Inner Exception information";
+
         var exceptions = new List<ExceptionModel>();
 
-        foreach (var exception in node.InnerHtml.Split("Inner Exception information"))
+        // Walks the block in place: splitting it into strings copied the whole block, and the report with it, three times.
+        // WriteContentTo is what InnerHtml returns for a parsed element with children, without also building its outer HTML.
+        var html = node.WriteContentTo().AsSpan();
+        while (true)
         {
-            var exceptionLines = exception.Split(["<br>", "</br>"], StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim().Trim('\n')).Where(x => x.Length != 0).ToList();
-            var type = exceptionLines.FirstOrDefault(x => x.StartsWith("Type: "))?.Substring(6) ?? string.Empty;
-            var message = exceptionLines.FirstOrDefault(x => x.StartsWith("Message: "))?.Substring(9) ?? string.Empty;
-            var source = exceptionLines.FirstOrDefault(x => x.StartsWith("Source: "))?.Substring(8) ?? string.Empty;
-            var callstackIdx = exceptionLines.FindIndex(x => x.StartsWith("CallStack:"));
-            var callstack = callstackIdx == -1 ? string.Empty : string.Join(Environment.NewLine, exceptionLines.Skip(callstackIdx + 1)).Replace("<ol>\n", "").Replace("<li>", "").Replace("</li>\n", Environment.NewLine).Replace("</ol>", "");
+            var delimiterIdx = html.IndexOf(innerExceptionDelimiter.AsSpan(), StringComparison.Ordinal);
+            var rest = delimiterIdx == -1 ? html : html.Slice(0, delimiterIdx);
+
+            string? type = null;
+            string? message = null;
+            string? source = null;
+            List<string>? callstackLines = null;
+            while (NextExceptionLine(ref rest, out var line))
+            {
+                if (type is null && StartsWithField(line, "Type: ")) type = line.Slice(6).ToString();
+                if (message is null && StartsWithField(line, "Message: ")) message = line.Slice(9).ToString();
+                if (source is null && StartsWithField(line, "Source: ")) source = line.Slice(8).ToString();
+
+                if (callstackLines is not null)
+                    callstackLines.Add(line.ToString());
+                else if (StartsWithField(line, "CallStack:"))
+                    callstackLines = new List<string>();
+            }
+
+            type ??= string.Empty;
+            message ??= string.Empty;
+            source ??= string.Empty;
+            var callstack = callstackLines is null ? string.Empty : string.Join(Environment.NewLine, callstackLines).Replace("<ol>\n", "").Replace("<li>", "").Replace("</li>\n", Environment.NewLine).Replace("</ol>", "");
             exceptions.Add(new ExceptionModel
             {
                 SourceAssemblyId = null,
@@ -291,6 +347,10 @@ public static class CrashReportParser
                 InnerException = null,
                 AdditionalMetadata = Array.Empty<MetadataModel>(),
             });
+
+            if (delimiterIdx == -1)
+                break;
+            html = html.Slice(delimiterIdx + innerExceptionDelimiter.Length);
         }
 
         var currentException = default(ExceptionModel);
